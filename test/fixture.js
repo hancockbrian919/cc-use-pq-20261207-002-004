@@ -7,6 +7,7 @@ import { credential,encodePublic,randomId,signed } from '../chronicle/crypto.js'
 import { start } from '../chronicle/main.js';
 import { connect } from '../chronicle/transport/client.js';
 import { sample,station } from '../chronicle/edge/station.js';
+import { relay } from '../chronicle/edge/relay.js';
 import { terminal } from '../chronicle/edge/terminal.js';
 import { roundOperator } from '../chronicle/edge/round-operator.js';
 
@@ -64,6 +65,28 @@ export async function fixture(t){
   }
   await enroll('bench','terminal');
   await enroll('spare','terminal');
+  const enrollRelay=async id=>{
+    const key=keys();
+    const publicKey=encodePublic(key);
+    const result=await req('admin','endpoints','POST',{id,kind:'relay',publicKey});
+    tokens[id]=result.token;
+    endpoints[id]={key,publicKey};
+    roster.set(id,{kind:'relay',publicKey});
+    return result;
+  };
+  const approvePath=(path,relayId,stationId,bounds={})=>
+    req('admin','relay-paths','POST',{
+      id:path,relay:relayId,station:stationId,
+      inboundBoundMs:bounds.inbound??20,outboundBoundMs:bounds.outbound??20
+    });
+  const disablePath=path=>req('admin','relay-paths/'+path+'/disable','POST');
+  const relayClient=id=>relay({id,key:endpoints[id].key,client:link(id)});
+  // A remote cabinet station signs its reading offline; the parcel travels to
+  // the center only through the relay, never over a direct channel.
+  const remoteParcel=(target,utc=base+tick,error=2)=>
+    sample(endpoints[target.station].key,target.station,target,utc,error);
+  const relayDeliver=(relayId,parcel,heldMs=2)=>
+    relayClient(relayId).deliver({parcel,heldMs});
   const create=(changes={})=>req('watch','rounds','POST',{
     quorum:2,windowMs:3000,maxRtt:100,maxWidth:70,...changes
   });
@@ -114,7 +137,8 @@ export async function fixture(t){
   };
   return {root,location,admin,auditSecret,authority,authorityPublic,base,tokens,endpoints,roster,enroll,
     req,link,create,challenge,reading,submit,seal,disabled,setClock,requestProof,proof,propose,approve,
-    requestAccess,access,edge,stationClient,audit,
+    requestAccess,access,edge,stationClient,audit,enrollRelay,approvePath,disablePath,relayClient,
+    remoteParcel,relayDeliver,
     operator:()=>roundOperator(link('watch')),tick:()=>tick,advance:time=>{tick+=time;},
     stop:()=>service.close(),address:()=>service.url,epoch:()=>service.epoch,
     async reopen(){await service.close();tick=10000;await launch();}};

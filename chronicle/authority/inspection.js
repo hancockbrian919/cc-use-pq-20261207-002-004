@@ -22,15 +22,23 @@ export function preview(ctx,id,at) {
   const {db}=ctx;
   const row=roundRow(db,id);
   const state=row.state!=='collecting'?row.state:row.epoch!==db.epoch || at>=row.expires?'expired':'collecting';
-  const observed=db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,x.received
+  const observed=db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,x.received,
+    h.relay AS relay_id,re.disabled AS relay_disabled,p.disabled AS path_disabled
     FROM challenges c JOIN endpoints e ON e.id=c.station
-    LEFT JOIN readings x ON x.challenge=c.challenge WHERE c.round=? ORDER BY c.sent,c.station`,id);
+    LEFT JOIN readings x ON x.challenge=c.challenge
+    LEFT JOIN handoffs h ON h.challenge=c.challenge
+    LEFT JOIN endpoints re ON re.id=h.relay
+    LEFT JOIN relay_paths p ON p.id=h.path
+    WHERE c.round=? ORDER BY c.sent,c.station`,id);
   const sources=observed.map(source=>{
     let status='waiting';
     if(source.disabled!==null)status='disabled';
+    else if(source.relay_id!==null && (source.relay_disabled!==null || source.path_disabled!==null))
+      status='relay_path_disabled';
     else if(source.received!==null)status='answered';
     else if(state!=='collecting' || at-source.sent>row.max_rtt)status='closed_without_answer';
-    return {station:source.station,domain:source.domain,status};
+    return {station:source.station,domain:source.domain,status,
+      relay:source.relay_id??null};
   });
   if(state!=='collecting') return {round:id,status:state,sources,fresh:false};
   const inputs=usableSamples(db,id);
@@ -63,19 +71,28 @@ export function readiness(db,terminal,id,now) {
     404,'ENDPOINT_UNKNOWN');
   const round=roundRow(db,hex(id,'round'));
   const item=db.one('SELECT * FROM estimates WHERE round=?',round.id);
-  const sources=item?JSON.parse(item.envelope).body.evidence:[];
-  const inactive=sources.filter(source=>db.one('SELECT disabled FROM endpoints WHERE id=?',source.station)?.disabled!==null)
+  const evidence=item?JSON.parse(item.envelope).body.evidence:[];
+  const inactive=sources=>sources.filter(source=>
+    db.one('SELECT disabled FROM endpoints WHERE id=?',source.station)?.disabled!==null)
     .map(source=>source.station);
+  const retiredRelays=[];
+  for (const source of evidence.filter(entry=>entry.relay)) {
+    const relay=db.one('SELECT disabled FROM endpoints WHERE id=?',source.relay);
+    const path=db.one('SELECT disabled FROM relay_paths WHERE id=?',source.path);
+    if (relay?.disabled!==null || path?.disabled!==null) retiredRelays.push(source.relay);
+  }
   const blockers=[];
   if(device.disabled!==null)blockers.push('terminal_disabled');
   if(!item)blockers.push('estimate_missing');
   if(round.epoch!==db.epoch || item && item.expires<=now)blockers.push('estimate_expired');
-  if(inactive.length>0)blockers.push('estimate_sources_disabled');
+  if(inactive(evidence).length>0)blockers.push('estimate_sources_disabled');
+  if(retiredRelays.length>0)blockers.push('estimate_relay_paths_disabled');
   const projected=item && round.epoch===db.epoch?forward(
     {lower:item.low,upper:item.high},elapsed(item.sealed,now)
   ):null;
   return {
-    terminal:device.id,round:round.id,eligible:blockers.length===0,blockers,retiredSources:inactive,
+    terminal:device.id,round:round.id,eligible:blockers.length===0,blockers,
+    retiredSources:inactive(evidence),retiredRelays:[...new Set(retiredRelays)],
     interval:projected,remainingMs:!item || round.epoch!==db.epoch?0:Math.max(0,item.expires-now)
   };
 }

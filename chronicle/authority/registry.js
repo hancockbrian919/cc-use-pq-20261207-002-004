@@ -48,7 +48,7 @@ export function enroll(ctx, actor, body, now) {
   const { db, auditKey }=ctx;
   shape(body,['id','kind','publicKey'],['domain','maxError']);
   const id = word(body.id,'endpoint');
-  must(['station','terminal'].includes(body.kind),422,'INVALID_ENDPOINT_KIND');
+  must(['station','terminal','relay'].includes(body.kind),422,'INVALID_ENDPOINT_KIND');
   if (body.kind === 'station') {
     word(body.domain,'domain');
     numeric(body.maxError,'maxError',1,2000);
@@ -84,4 +84,42 @@ export function activeRoster(db) {
     id:row.id,kind:row.kind,domain:row.domain,enrolledAt:row.enrolled,disabledAt:row.disabled,
     maximumError:row.max_error
   }));
+}
+
+function pathView(row) {
+  return {id:row.id,relay:row.relay,station:row.station,
+    inboundBoundMs:row.inbound_ms,outboundBoundMs:row.outbound_ms,
+    enrolledAt:row.enrolled,disabledAt:row.disabled};
+}
+
+export function approvePath(ctx, actor, body, now) {
+  const { db, auditKey }=ctx;
+  shape(body,['id','relay','station','inboundBoundMs','outboundBoundMs']);
+  const id=word(body.id,'path');
+  const relay=endpoint(db,body.relay,'relay');
+  const station=endpoint(db,body.station,'station');
+  must(relay.disabled===null,409,'RELAY_DISABLED');
+  must(station.disabled===null,409,'STATION_DISABLED');
+  const inbound=numeric(body.inboundBoundMs,'inboundBoundMs',1,5000);
+  const outbound=numeric(body.outboundBoundMs,'outboundBoundMs',1,5000);
+  must(!db.one('SELECT 1 FROM relay_paths WHERE id=?',id),409,'RELAY_PATH_EXISTS');
+  db.write('INSERT INTO relay_paths VALUES (?,?,?,?,?,?,NULL)',
+    id,relay.id,station.id,inbound,outbound,now);
+  log(db,auditKey,now,actor.id,'relay-path.approved',id,
+    {relay:relay.id,station:station.id,inbound,outbound});
+  return pathView(db.one('SELECT * FROM relay_paths WHERE id=?',id));
+}
+
+export function disablePath(ctx, actor, id, now) {
+  const {db,auditKey}=ctx;
+  const row=existing(db.one('SELECT * FROM relay_paths WHERE id=?',word(id,'path')),404,'RELAY_PATH_UNKNOWN');
+  if (row.disabled!==null) return {...pathView(row),repeated:true};
+  db.write('UPDATE relay_paths SET disabled=? WHERE id=?',now,id);
+  log(db,auditKey,now,actor.id,'relay-path.disabled',id,
+    {relay:row.relay,station:row.station});
+  return {...pathView(db.one('SELECT * FROM relay_paths WHERE id=?',id)),repeated:false};
+}
+
+export function listPaths(db) {
+  return db.rows('SELECT * FROM relay_paths ORDER BY id').map(pathView);
 }

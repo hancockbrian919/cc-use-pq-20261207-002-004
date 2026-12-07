@@ -13,21 +13,35 @@ export function exportBundle(db,id) {
       FROM readings r JOIN challenges c ON c.challenge=r.challenge JOIN endpoints e ON e.id=c.station
       WHERE c.round=? AND r.digest=?`,id,source.digest);
     must(row,500,'EVIDENCE_MISSING');
-    return {
+    const sample={
       station:row.station,domain:row.domain,publicKey:row.public_key,maxError:row.max_error,
       sent:row.sent,received:row.received,reading:{body:JSON.parse(row.signed_body),signature:row.signature}
     };
+    const relayed=db.one(`SELECT h.*,re.public_key AS relay_key FROM handoffs h
+      JOIN endpoints re ON re.id=h.relay
+      JOIN readings r ON r.challenge=h.challenge
+      WHERE r.digest=?`,source.digest);
+    if (relayed) {
+      sample.relay=relayed.relay;
+      sample.path={id:relayed.path,inboundBoundMs:relayed.inbound_bound,outboundBoundMs:relayed.outbound_bound};
+      sample.relayPublicKey=relayed.relay_key;
+      sample.handoff={body:JSON.parse(relayed.signed_body),signature:relayed.signature};
+      sample.heldMs=relayed.held_ms;
+    }
+    return sample;
   });
   return {estimate,limits:{maxRtt:e.max_rtt,maxWidth:e.max_width},sealedAt:e.sealed,
     roundEndsAt:e.round_end,samples};
 }
 
 function verifySample(source,ref,estimate,limits,sealedAt,roster) {
-  shape(source,['station','domain','publicKey','maxError','sent','received','reading']);
+  shape(source,['station','domain','publicKey','maxError','sent','received','reading'],
+    ['relay','path','relayPublicKey','handoff','heldMs']);
   word(source.station,'station');
   word(source.domain,'domain');
   const pin=existing(roster.get(source.station),403,'EVIDENCE_UNPINNED');
-  must(pin.publicKey===source.publicKey && pin.domain===source.domain && pin.maxError===source.maxError,
+  must((pin.kind??'station')==='station' && pin.publicKey===source.publicKey &&
+    pin.domain===source.domain && pin.maxError===source.maxError,
     403,'EVIDENCE_ROSTER_MISMATCH');
   shape(source.reading,['body','signature']);
   const body=shape(source.reading.body,['round','station','challenge','utc','error','epoch']);
@@ -43,7 +57,37 @@ function verifySample(source,ref,estimate,limits,sealedAt,roster) {
   numeric(source.received,'received',source.sent,sealedAt);
   const duration=elapsed(source.sent,source.received);
   must(duration<=limits.maxRtt,409,'EVIDENCE_ROUND_TRIP');
-  return forward(evidenceInterval(body.utc,body.error,duration),elapsed(source.received,sealedAt));
+  let transit=duration;
+  if (source.relay!==undefined) {
+    // The relay only proves custody of the same parcel and the hold it
+    // observed. The two link bounds are the administrator-approved path
+    // snapshot carried inside the sealed evidence, and re-checked against the
+    // historical relay pin so an offlined path still verifies exactly as it
+    // was qualified at the time.
+    word(source.relay,'relay');
+    shape(source.path,['id','inboundBoundMs','outboundBoundMs']);
+    word(source.path.id,'path');
+    numeric(source.path.inboundBoundMs,'inboundBoundMs',1,5000);
+    numeric(source.path.outboundBoundMs,'outboundBoundMs',1,5000);
+    numeric(source.heldMs,'heldMs',0,5000);
+    shape(source.handoff,['body','signature']);
+    const relayPin=existing(roster.get(source.relay),403,'EVIDENCE_RELAY_UNPINNED');
+    must(relayPin.kind==='relay',403,'EVIDENCE_RELAY_ROSTER_MISMATCH');
+    authenticate(relayPin.publicKey,'handoff',source.handoff);
+    must(relayPin.publicKey===source.relayPublicKey,403,'EVIDENCE_RELAY_ROSTER_MISMATCH');
+    const hb=shape(source.handoff.body,['round','station','relay','challenge','parcel','heldMs','epoch']);
+    hex(hb.parcel,'parcel');
+    must(hb.round===body.round && hb.challenge===body.challenge && hb.station===source.station &&
+      hb.relay===source.relay && hb.epoch===body.epoch && hb.heldMs===source.heldMs &&
+      hb.parcel===ref.digest &&
+      (ref.relay??null)===source.relay && (ref.path??null)===source.path.id,
+    403,'HANDOFF_MISMATCH');
+    transit=source.path.inboundBoundMs+source.heldMs+source.path.outboundBoundMs;
+    must(transit<=duration,409,'HANDOFF_TRANSIT_INCONSISTENT');
+  } else {
+    must(ref.relay===undefined && ref.path===undefined,403,'HANDOFF_MISMATCH');
+  }
+  return forward(evidenceInterval(body.utc,body.error,transit),elapsed(source.received,sealedAt));
 }
 
 export function verifyBundle(bundle,authority,roster) {
@@ -66,7 +110,7 @@ export function verifyBundle(bundle,authority,roster) {
   must(Array.isArray(bundle.samples) && Array.isArray(body.evidence) &&
     bundle.samples.length===body.evidence.length && bundle.samples.length<=15,409,'EVIDENCE_COUNT');
   const intervals=bundle.samples.map((sample,index)=>{
-    const reference=shape(body.evidence[index],['station','domain','digest','sent','received']);
+    const reference=shape(body.evidence[index],['station','domain','digest','sent','received'],['relay','path']);
     return verifySample(sample,reference,body,bundle.limits,bundle.sealedAt,roster);
   });
   must(new Set(bundle.samples.map(item=>item.domain)).size===bundle.samples.length,

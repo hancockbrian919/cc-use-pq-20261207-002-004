@@ -16,9 +16,31 @@ function verifySample(db,item) {
     body.epoch===item.epoch && body.error>=station.max_error && station.domain===item.domain &&
     commitment(envelope)===item.digest,'reading_binding',item.challenge);
   const duration=elapsed(item.sent,item.received);
-  const bounds=evidenceInterval(body.utc,body.error,duration);
-  check(item.received<item.expires && duration<=item.max_rtt &&
-    bounds.lower===item.low && bounds.upper===item.high,'reading_interval',item.challenge);
+  check(item.received<item.expires && duration<=item.max_rtt,'reading_round_trip',item.challenge);
+  const handoff=db.one('SELECT * FROM handoffs WHERE challenge=?',item.challenge);
+  let transit=duration;
+  if (handoff) {
+    const relay=db.one('SELECT * FROM endpoints WHERE id=?',handoff.relay);
+    const path=db.one('SELECT * FROM relay_paths WHERE id=?',handoff.path);
+    const handoffEnvelope={body:JSON.parse(handoff.signed_body),signature:handoff.signature};
+    authenticate(relay.public_key,'handoff',handoffEnvelope);
+    const hb=handoffEnvelope.body;
+    check(hb.round===item.round && hb.challenge===item.challenge && hb.station===item.station &&
+      hb.relay===handoff.relay && hb.epoch===item.epoch && hb.heldMs===handoff.held_ms &&
+      hb.parcel===item.digest && commitment(handoffEnvelope)===handoff.digest &&
+      path.relay===handoff.relay && path.station===item.station &&
+      path.inbound_ms===handoff.inbound_bound && path.outbound_ms===handoff.outbound_bound,
+      'handoff_binding',item.challenge);
+    transit=handoff.inbound_bound+handoff.held_ms+handoff.outbound_bound;
+    check(transit<=duration,'handoff_transit',item.challenge);
+  }
+  const bounds=evidenceInterval(body.utc,body.error,transit);
+  check(bounds.lower===item.low && bounds.upper===item.high,'reading_interval',item.challenge);
+}
+function verifyHandoffOrphans(db) {
+  const orphaned=db.rows(`SELECT h.challenge FROM handoffs h LEFT JOIN readings r ON r.challenge=h.challenge
+    WHERE r.challenge IS NULL`);
+  check(orphaned.length===0,'handoff_orphans','db');
 }
 function verifyEstimate(db,publicMaterial,item) {
   const envelope=JSON.parse(item.envelope);
@@ -30,9 +52,15 @@ function verifyEstimate(db,publicMaterial,item) {
     body.sealedAt===item.sealed && body.roundEndsAt===item.round_expiry && commitment(envelope)===item.digest &&
     item.sealed<item.round_expiry && item.expires===item.sealed+15000,'estimate_binding',item.round);
   const samples=body.evidence.map(source=>{
-    const row=db.one(`SELECT c.station,c.domain,c.sent,r.received,r.low,r.high FROM readings r
-      JOIN challenges c ON c.challenge=r.challenge WHERE c.round=? AND r.digest=?`,item.round,source.digest);
-    check(row?.station===source.station && row.domain===source.domain && row.sent===source.sent && row.received===source.received,'estimate_evidence',item.round);
+    const row=db.rows(`SELECT c.station,c.domain,c.sent,r.received,r.low,r.high,h.challenge AS hc
+      FROM readings r JOIN challenges c ON c.challenge=r.challenge
+      LEFT JOIN handoffs h ON h.challenge=r.challenge
+      WHERE c.round=? AND r.digest=?`,item.round,source.digest)[0];
+    check(row?.station===source.station && row.domain===source.domain && row.sent===source.sent &&
+      row.received===source.received &&
+      (source.relay??null)===(row.hc?db.one('SELECT relay FROM handoffs WHERE challenge=?',row.hc).relay:null) &&
+      (source.path??null)===(row.hc?db.one('SELECT path FROM handoffs WHERE challenge=?',row.hc).path:null),
+      'estimate_evidence',item.round);
     return forward({lower:row.low,upper:row.high},elapsed(row.received,item.sealed));
   });
   check(new Set(body.evidence.map(source=>source.domain)).size===samples.length,
@@ -74,6 +102,7 @@ function verifyAccess(material,row) {
 
 export function integrity(db,material) {
   check(db.rows('PRAGMA foreign_key_check').length===0,'foreign_keys','db');
+  verifyHandoffOrphans(db);
   const readings=db.rows(`SELECT x.*,c.station,c.round,c.domain,c.sent,r.epoch,r.expires,r.max_rtt FROM readings x
     JOIN challenges c ON c.challenge=x.challenge JOIN rounds r ON r.id=c.round`);
   for (const row of readings) verifySample(db,row);
@@ -85,5 +114,6 @@ export function integrity(db,material) {
   const accesses=db.rows(`SELECT a.*,p.envelope,p.issued,p.expires,e.service,e.terminal,e.starts,e.ends,e.approved_by
     FROM accesses a JOIN time_proofs p ON p.id=a.proof JOIN exercises e ON e.id=a.exercise`);
   for (const row of accesses) verifyAccess(material,row);
-  return {readings:readings.length,estimates:estimates.length,proofs:proofs.length,decisions:accesses.length};
+  return {readings:readings.length,estimates:estimates.length,proofs:proofs.length,decisions:accesses.length,
+    handoffs:db.rows('SELECT count(*) AS n FROM handoffs')[0].n};
 }

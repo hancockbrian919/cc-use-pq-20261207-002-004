@@ -105,9 +105,26 @@ export function collect(ctx,actor,input,at) {
 }
 
 export function usableSamples(db,round) {
-  return db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,r.* FROM readings r JOIN challenges c
-    ON c.challenge=r.challenge JOIN endpoints e ON e.id=c.station WHERE c.round=? AND e.disabled IS NULL
+  return db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,r.*,
+    h.relay AS relay_id,h.path AS path_id,re.disabled AS relay_disabled,p.disabled AS path_disabled
+    FROM readings r JOIN challenges c ON c.challenge=r.challenge
+    JOIN endpoints e ON e.id=c.station
+    LEFT JOIN handoffs h ON h.challenge=r.challenge
+    LEFT JOIN endpoints re ON re.id=h.relay
+    LEFT JOIN relay_paths p ON p.id=h.path
+    WHERE c.round=? AND e.disabled IS NULL
+    AND (h.challenge IS NULL OR (re.disabled IS NULL AND p.disabled IS NULL))
     ORDER BY c.station`,round);
+}
+
+function evidenceReference(sample) {
+  const ref={station:sample.station,domain:sample.domain,digest:sample.digest,
+    sent:sample.sent,received:sample.received};
+  if (sample.relay_id) {
+    ref.relay=sample.relay_id;
+    ref.path=sample.path_id;
+  }
+  return ref;
 }
 
 export function closeRound(ctx,actor,id,at) {
@@ -126,8 +143,7 @@ export function closeRound(ctx,actor,id,at) {
   }
   const body={round:id,epoch:db.epoch,lower:result.lower,upper:result.upper,
     quorum:row.quorum,maxRtt:row.max_rtt,maxWidth:row.max_width,sealedAt:at,roundEndsAt:row.expires,
-    evidence:samples.map(sample=>({station:sample.station,domain:sample.domain,digest:sample.digest,
-      sent:sample.sent,received:sample.received}))};
+    evidence:samples.map(evidenceReference)};
   const estimate=signed(authority,'estimate',body);
   const digest=commitment(estimate);
   db.write('INSERT INTO estimates VALUES (?,?,?,?,?,?,?)',
@@ -139,12 +155,19 @@ export function closeRound(ctx,actor,id,at) {
 
 export function roundStatus(db,id) {
   const round=roundRow(db,id);
-  const inputs=db.rows(`SELECT c.station,c.domain,c.sent,r.received,r.digest,e.disabled FROM challenges c
-    JOIN endpoints e ON e.id=c.station LEFT JOIN readings r ON r.challenge=c.challenge
+  const inputs=db.rows(`SELECT c.station,c.domain,c.sent,r.received,r.digest,e.disabled,
+    h.relay AS relay_id,h.path AS path_id,re.disabled AS relay_disabled,p.disabled AS path_disabled
+    FROM challenges c JOIN endpoints e ON e.id=c.station
+    LEFT JOIN readings r ON r.challenge=c.challenge
+    LEFT JOIN handoffs h ON h.challenge=c.challenge
+    LEFT JOIN endpoints re ON re.id=h.relay
+    LEFT JOIN relay_paths p ON p.id=h.path
     WHERE c.round=? ORDER BY c.station`,id);
   const sealed=db.one('SELECT envelope FROM estimates WHERE round=?',id);
   return {...roundView(round),inputs:inputs.map(item=>({
     station:item.station,domain:item.domain,answered:item.digest!==null,digest:item.digest,
-    roundTrip:item.received===null?null:item.received-item.sent,disabled:item.disabled!==null
+    roundTrip:item.received===null?null:item.received-item.sent,disabled:item.disabled!==null,
+    relay:item.relay_id??null,path:item.path_id??null,
+    relayFenced:item.relay_id!==null && (item.relay_disabled!==null || item.path_disabled!==null)
   })),estimate:sealed?JSON.parse(sealed.envelope):null};
 }

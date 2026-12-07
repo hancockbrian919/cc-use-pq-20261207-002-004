@@ -8,7 +8,7 @@ CREATE TABLE staff(
 ) STRICT;
 CREATE TABLE endpoints(
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK(kind IN ('station','terminal')),
+  kind TEXT NOT NULL CHECK(kind IN ('station','terminal','relay')),
   domain TEXT,
   public_key TEXT UNIQUE NOT NULL,
   token TEXT UNIQUE NOT NULL,
@@ -47,6 +47,26 @@ CREATE TABLE readings(
   received INTEGER NOT NULL,
   low INTEGER NOT NULL,
   high INTEGER NOT NULL
+) STRICT;
+CREATE TABLE relay_paths(
+  id TEXT PRIMARY KEY,
+  relay TEXT NOT NULL REFERENCES endpoints(id),
+  station TEXT NOT NULL REFERENCES endpoints(id),
+  inbound_ms INTEGER NOT NULL,
+  outbound_ms INTEGER NOT NULL,
+  enrolled INTEGER NOT NULL,
+  disabled INTEGER
+) STRICT;
+CREATE TABLE handoffs(
+  challenge TEXT PRIMARY KEY REFERENCES challenges(challenge),
+  relay TEXT NOT NULL REFERENCES endpoints(id),
+  path TEXT NOT NULL REFERENCES relay_paths(id),
+  held_ms INTEGER NOT NULL,
+  inbound_bound INTEGER NOT NULL,
+  outbound_bound INTEGER NOT NULL,
+  signed_body TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  digest TEXT UNIQUE NOT NULL
 ) STRICT;
 CREATE TABLE estimates(
   round TEXT PRIMARY KEY REFERENCES rounds(id),
@@ -97,5 +117,57 @@ CREATE TABLE ledger(
   previous TEXT NOT NULL,
   mac TEXT NOT NULL UNIQUE
 ) STRICT;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 `;
+
+export function migrateV1(db) {
+  db.exec('PRAGMA foreign_keys=OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    db.exec(`
+CREATE TABLE endpoints_new(
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('station','terminal','relay')),
+  domain TEXT,
+  public_key TEXT UNIQUE NOT NULL,
+  token TEXT UNIQUE NOT NULL,
+  enrolled INTEGER NOT NULL,
+  disabled INTEGER,
+  max_error INTEGER
+) STRICT;
+INSERT INTO endpoints_new SELECT id,kind,domain,public_key,token,enrolled,disabled,max_error FROM endpoints;
+CREATE TABLE relay_paths(
+  id TEXT PRIMARY KEY,
+  relay TEXT NOT NULL REFERENCES endpoints_new(id),
+  station TEXT NOT NULL REFERENCES endpoints_new(id),
+  inbound_ms INTEGER NOT NULL,
+  outbound_ms INTEGER NOT NULL,
+  enrolled INTEGER NOT NULL,
+  disabled INTEGER
+) STRICT;
+CREATE TABLE handoffs(
+  challenge TEXT PRIMARY KEY,
+  relay TEXT NOT NULL,
+  path TEXT NOT NULL,
+  held_ms INTEGER NOT NULL,
+  inbound_bound INTEGER NOT NULL,
+  outbound_bound INTEGER NOT NULL,
+  signed_body TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  digest TEXT UNIQUE NOT NULL
+) STRICT;
+PRAGMA legacy_alter_table=ON;
+DROP TABLE endpoints;
+ALTER TABLE endpoints_new RENAME TO endpoints;
+PRAGMA legacy_alter_table=OFF;
+PRAGMA user_version=2;
+COMMIT;
+`);
+    db.exec('PRAGMA foreign_key_check;');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  } finally {
+    db.exec('PRAGMA foreign_keys=ON;');
+  }
+}

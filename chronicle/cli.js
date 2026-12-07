@@ -1,11 +1,12 @@
 import { createPrivateKey } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { ticks } from './main.js';
 import { must, numeric, shape } from './input.js';
 import { connect } from './transport/client.js';
 import { roundOperator } from './edge/round-operator.js';
-import { station } from './edge/station.js';
+import { station, sample } from './edge/station.js';
+import { relay } from './edge/relay.js';
 import { terminal } from './edge/terminal.js';
 import { verifyArchive,verifyBundle } from './authority/bundle.js';
 
@@ -29,6 +30,18 @@ async function run([action,...args]){
     return archivePath? verifyArchive(await json(archivePath),bundle,authority.publicKey,pins)
       :verifyBundle(bundle,authority.publicKey,pins);
   }
+  if(action==='parcel'){
+    // Remote cabinet stations never connect to the center: they sign the
+    // reading locally and hand the parcel file to an approved relay path.
+    requireArgs(args,3);
+    const [challengePath,outPath,errorMs]=args;
+    const challenge=shape(await json(challengePath),
+      ['round','station','challenge','epoch'],['maxRtt','repeated']);
+    const envelope=sample(await keyFile(),challenge.station,challenge,Date.now(),
+      numeric(Number(errorMs),'error',1,2000));
+    await writeFile(resolve(outPath),JSON.stringify(envelope,null,2));
+    return {out:outPath,station:challenge.station,round:challenge.round};
+  }
   const client=connect(process.env.CHRONICLE_URL??'http://127.0.0.1:8080',process.env.CHRONICLE_TOKEN);
   const operator=roundOperator(client);
   if(action==='open'){
@@ -46,6 +59,14 @@ async function run([action,...args]){
     const result=await clock.drain();
     if(result.errors.length)process.exitCode=2;
     return result;
+  }
+  if(action==='relay'){
+    // args: relayId parcelPath heldMs — the relay signs custody of the parcel
+    // and submits it over the center-approved path for this relay/station.
+    requireArgs(args,3);
+    const device=relay({client,key:await keyFile(),id:args[0]});
+    const parcel=await json(args[1]);
+    return device.deliver({parcel,heldMs:numeric(Number(args[2]),'heldMs',0,5000)});
   }
   must(action==='admit',422,'UNKNOWN_ACTION');
   requireArgs(args,1);

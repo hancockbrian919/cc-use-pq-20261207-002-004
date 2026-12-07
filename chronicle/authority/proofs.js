@@ -20,6 +20,11 @@ export function liveEstimate(db, id, at) {
   const basis=JSON.parse(estimate.envelope).body.evidence;
   const active=basis.every(source=>db.one('SELECT disabled FROM endpoints WHERE id=?',source.station)?.disabled===null);
   must(active,410,'ESTIMATE_SOURCE_RETIRED');
+  for (const source of basis.filter(entry=>entry.relay)) {
+    const relay=db.one('SELECT disabled FROM endpoints WHERE id=?',source.relay);
+    const path=db.one('SELECT disabled FROM relay_paths WHERE id=?',source.path);
+    must(relay && relay.disabled===null && path && path.disabled===null,410,'RELAY_PATH_RETIRED');
+  }
   return estimate;
 }
 

@@ -1,5 +1,6 @@
-import { staff,enroll,disable,activeRoster } from '../authority/registry.js';
+import { staff,enroll,disable,activeRoster,approvePath,disablePath,listPaths } from '../authority/registry.js';
 import { collect,closeRound,createRound,issueChallenge,roundStatus,stationChallenges } from '../authority/rounds.js';
+import { relayChallenges,acceptHandoff } from '../authority/relay.js';
 import { issueProof } from '../authority/proofs.js';
 import { accessHistory,approve,exerciseStatus,propose,requestAccess,revoke } from '../authority/exercises.js';
 import { audit,history } from '../authority/audit.js';
@@ -29,6 +30,10 @@ export function routes(ctx) {
     route('POST','/endpoints',['admin'],({actor,body,at})=>enroll(ctx,actor,body,at),{json:true}),
     route('POST','/endpoints/'+id+'/disable',['admin'],({actor,args:[name],at})=>disable(ctx,actor,name,at)),
     route('GET','/endpoints',managers,()=>activeRoster(ctx.db)),
+    route('POST','/relay-paths',['admin'],({actor,body,at})=>approvePath(ctx,actor,body,at),{json:true}),
+    route('POST','/relay-paths/'+id+'/disable',['admin'],({actor,args:[name],at})=>
+      disablePath(ctx,actor,name,at)),
+    route('GET','/relay-paths',managers,()=>listPaths(ctx.db)),
     route('GET','/rounds',managers,({url,at})=>
       recentRounds(ctx.db,at,param(url,'limit',50),param(url,'epoch',0)),{query:['limit','epoch']}),
     route('GET','/rounds/'+digest+'/preview',managers,({args:[id],at})=>preview(ctx,id,at)),
@@ -43,6 +48,8 @@ export function routes(ctx) {
     route('GET','/rounds/'+digest,managers,({args:[round]})=>roundStatus(ctx.db,round)),
     route('GET','/station/challenges',['station'],({actor,at})=>stationChallenges(ctx,actor,at)),
     route('POST','/station/readings',['station'],({actor,body,at})=>collect(ctx,actor,body,at),{json:true}),
+    route('GET','/relay/challenges',['relay'],({actor,at})=>relayChallenges(ctx,actor,at)),
+    route('POST','/relay/handoffs',['relay'],({actor,body,at})=>acceptHandoff(ctx,actor,body,at),{json:true}),
     route('POST','/terminal/proofs',['terminal'],({actor,body,at})=>issueProof(ctx,actor,body,at),{json:true}),
     route('POST','/exercises',['operator'],({actor,body,at})=>propose(ctx,actor,body,at),{json:true}),
     route('POST','/exercises/'+id+'/approve',['reviewer'],({actor,args:[exercise],at})=>approve(ctx,actor,exercise,at)),

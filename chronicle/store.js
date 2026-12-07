@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { schema } from './schema.js';
+import { schema, migrateV1 } from './schema.js';
 import { must } from './input.js';
 import { hash,keyed } from './crypto.js';
 
@@ -7,10 +7,16 @@ export function store(location, publicMaterial, auditKey, admin, wallTime) {
   const db = new DatabaseSync(location);
   let epoch;
   try {
-    db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;');
-    db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
+    db.exec('PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;');
     const { user_version: version } = db.prepare('PRAGMA user_version').get();
-    must(version === 0 || version === 1, 500, 'DATABASE_FORMAT');
+    must(version === 0 || version === 1 || version === 2, 500, 'DATABASE_FORMAT');
+    if (version === 1) {
+      // foreign_keys cannot be toggled inside a transaction; run the table
+      // rebuild as its own unit, then reopen with enforcement for normal use.
+      migrateV1(db);
+    }
+    db.exec('PRAGMA foreign_keys=ON;');
+    db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
     if (version === 0) {
       db.exec(schema);
       db.prepare("INSERT INTO meta VALUES ('authority',?)").run(hash(publicMaterial));

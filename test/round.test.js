@@ -103,7 +103,7 @@ test('independent inconsistent domains do not form a false estimate',async t=>{
   assert.equal(sealed.highest,1);
   await fails(f.proof(round),404,'ESTIMATE_UNKNOWN');
   assert.deepEqual((await f.req('audit','integrity')).state,
-    {readings:3,estimates:0,proofs:0,decisions:0});
+    {readings:3,estimates:0,proofs:0,decisions:0,handoffs:0});
 });
 
 test('station disable fences active evidence but leaves unrelated sources and prior audits available',async t=>{
